@@ -1,10 +1,15 @@
+from __future__ import annotations
+
 from pathlib import Path
 from typing import Any
 
-import numpy as np
+# numpy, cv2 and ultralytics are optional — the server starts without them.
+# Functions that actually use them will return a graceful fallback or raise at call time.
+try:
+    import numpy as np
+except ImportError:
+    np = None  # type: ignore[assignment]
 
-# cv2 and ultralytics are optional — the server starts without them.
-# Functions that actually use them will raise a clear error at call time.
 try:
     import cv2
     _CV2_AVAILABLE = True
@@ -469,6 +474,17 @@ def analyze_frame(image_path: str, *, low_light_assist: bool = False) -> dict:
       never modified — UI still shows the natural camera JPEG.
     - If frame is bright: daytime path only (conf=0.25, no enhancement).
     """
+    if not _CV2_AVAILABLE or not _YOLO_AVAILABLE or np is None:
+        return {
+            "vehicle_count": 0,
+            "person_count": 0,
+            "detections": [],
+            "night_mode": False,
+            "frame_brightness": None,
+            "detect_conf": None,
+            "vision_available": False,
+        }
+
     bgr = cv2.imread(image_path)
     if bgr is None:
         return _run_yolo(image_path, conf=DAY_CONF, imgsz=DAY_IMGSZ)

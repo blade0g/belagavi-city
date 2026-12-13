@@ -1,8 +1,8 @@
 import asyncio
-import asyncio
 import base64
 import json
 import logging
+import os
 import re
 import time
 from typing import Any, Literal, Optional
@@ -73,16 +73,15 @@ class GemmaService:
         max_output_tokens: Optional[int] = None,
         timeout: Optional[float] = None,
     ) -> str:
-        # Throttle requests to avoid Google API rate limiting
+        # Throttle requests to avoid Google API rate limiting (only when calling live external APIs)
         async with self._request_semaphore:
-            # Wait until minimum interval has passed since last request
-            elapsed = time.time() - self._last_request_time
-            if elapsed < self._min_request_interval:
-                wait_time = self._min_request_interval - elapsed
-                logger.debug(f"[Gemma] Throttling: waiting {wait_time:.2f}s before next request")
-                await asyncio.sleep(wait_time)
-            
-            self._last_request_time = time.time()
+            if self.google_api_key or (self.gemma_api_key and self.gemma_api_base_url):
+                elapsed = time.time() - self._last_request_time
+                if elapsed < self._min_request_interval:
+                    wait_time = self._min_request_interval - elapsed
+                    logger.debug(f"[Gemma] Throttling: waiting {wait_time:.2f}s before next request")
+                    await asyncio.sleep(wait_time)
+                self._last_request_time = time.time()
             return await self._generate_impl(
                 system_prompt,
                 user_prompt,
@@ -418,6 +417,11 @@ class GemmaService:
     async def _call_ollama(
         self, system_prompt: str, user_prompt: str, image_b64: Optional[str]
     ) -> Optional[str]:
+        if not self.ollama_url or (
+            os.environ.get("VERCEL")
+            and ("localhost" in self.ollama_url or "127.0.0.1" in self.ollama_url)
+        ):
+            return None
         payload: dict[str, Any] = {
             "model": self.model_id,
             "messages": [

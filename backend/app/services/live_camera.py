@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -71,7 +72,11 @@ PRIMARY_CAMERA_ID = "camera_1"
 
 _request_headers = {"User-Agent": "BelagaviCityPulse/1.0 (civic demo)"}
 
-STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+STATIC_DIR = (
+    Path("/tmp/static")
+    if os.environ.get("VERCEL")
+    else Path(__file__).resolve().parent.parent / "static"
+)
 
 POLL_INTERVAL_SECONDS = 12
 FETCH_TIMEOUT_SECONDS = 15

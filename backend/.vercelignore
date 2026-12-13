@@ -1,0 +1,10 @@
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.db
+yolov8n.pt
+tests/
+*.txt
+!requirements.txt

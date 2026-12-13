@@ -1,9 +1,11 @@
 import asyncio
 import logging
+import os
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
@@ -29,10 +31,32 @@ from app.seed.data import seed_database
 from app.services.gemma import explain_live_camera, explain_live_cameras_batch
 from app.services.live_camera import live_camera_background_loop
 
-STATIC_DIR = Path(__file__).parent / "static"
+_IS_VERCEL = bool(os.environ.get("VERCEL"))
+STATIC_DIR = Path("/tmp/static") if _IS_VERCEL else Path(__file__).parent / "static"
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
 
 logger = logging.getLogger("belagavi_citypulse")
+_db_init_lock = threading.Lock()
+_db_initialized = False
+
+
+def _ensure_db_initialized() -> None:
+    """Create tables, run lightweight migrations, and seed demo data once."""
+    global _db_initialized
+    if _db_initialized:
+        return
+    with _db_init_lock:
+        if _db_initialized:
+            return
+        Base.metadata.create_all(bind=engine)
+        migrate_schema()
+        db = SessionLocal()
+        try:
+            seed_database(db)
+        finally:
+            db.close()
+        STATIC_DIR.mkdir(parents=True, exist_ok=True)
+        _db_initialized = True
 
 
 def _mask_secret(value: str) -> str:
@@ -49,29 +73,23 @@ async def lifespan(app: FastAPI):
         _mask_secret(settings.gemma_api_key),
         settings.gemma_api_base_url or "EMPTY",
     )
-    Base.metadata.create_all(bind=engine)
-    migrate_schema()
+    _ensure_db_initialized()
 
-    db = SessionLocal()
-    try:
-        seed_database(db)
-    finally:
-        db.close()
-
-    STATIC_DIR.mkdir(parents=True, exist_ok=True)
-
-    camera_task = asyncio.create_task(
-        live_camera_background_loop(explain_live_camera, explain_live_cameras_batch)
-    )
+    camera_task = None
+    if not _IS_VERCEL:
+        camera_task = asyncio.create_task(
+            live_camera_background_loop(explain_live_camera, explain_live_cameras_batch)
+        )
 
     try:
         yield
     finally:
-        camera_task.cancel()
-        try:
-            await camera_task
-        except asyncio.CancelledError:
-            pass
+        if camera_task is not None:
+            camera_task.cancel()
+            try:
+                await camera_task
+            except asyncio.CancelledError:
+                pass
 
 
 app = FastAPI(
@@ -82,11 +100,18 @@ app = FastAPI(
 )
 
 
-origins = [o.strip() for o in settings.cors_origins.split(",")]
+@app.middleware("http")
+async def ensure_db_middleware(request: Request, call_next):
+    _ensure_db_initialized()
+    return await call_next(request)
+
+
+origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()]
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
+    allow_origin_regex=r"https://.*\.vercel\.app",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

@@ -1,17 +1,30 @@
+import os
 from pydantic_settings import BaseSettings
 import logging
 
 logger = logging.getLogger(__name__)
 
+_DEFAULT_DB_URL = (
+    "sqlite:////tmp/belagavi_citypulse.db"
+    if os.environ.get("VERCEL")
+    else "sqlite:///./belagavi_citypulse.db"
+)
+
+
 class Settings(BaseSettings):
-    database_url: str = "sqlite:///./belagavi_citypulse.db"
+    database_url: str = _DEFAULT_DB_URL
     gemma_model_id: str = "gemma-4-26b-a4b-it"  # Matches GEMMA_MODEL_ID in .env
     google_api_key: str = ""
     # Generic OpenAI-compatible provider (HuggingFace, OpenRouter, Groq, Together, etc.)
     gemma_api_key: str = ""
     gemma_api_base_url: str = ""  # e.g. https://api-inference.huggingface.co/models/google/gemma-4-26b-a4b-it/v1
     ollama_base_url: str = "http://localhost:11434"
-    cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000,http://localhost:3010,http://127.0.0.1:3010,http://localhost:3001,http://127.0.0.1:3001"
+    cors_origins: str = (
+        "http://localhost:3000,http://127.0.0.1:3000,"
+        "http://localhost:3010,http://127.0.0.1:3010,"
+        "http://localhost:3001,http://127.0.0.1:3001,"
+        "https://project-4fml8.vercel.app"
+    )
     openweather_api_key: str = ""
     tomtom_api_key: str = ""
     nominatim_email: str = ""

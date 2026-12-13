@@ -7,6 +7,8 @@ service, and returns structured JSON. Nothing is mocked or hardcoded.
 
 from __future__ import annotations
 
+from collections import Counter
+import math
 import re
 from typing import Any, Awaitable, Callable
 
@@ -79,6 +81,32 @@ def _ward_not_found(ward_name: str, db: Session) -> dict[str, Any]:
 _rag_chunks: list[dict[str, Any]] = []
 _rag_vectorizer = None
 _rag_matrix = None
+_rag_idf: dict[str, float] = {}
+_rag_doc_vecs: list[dict[str, float]] = []
+_rag_method: str = "tfidf_sklearn"
+
+
+def _tokenize_simple(text: str) -> list[str]:
+    words = re.findall(r"[a-z0-9]+", (text or "").lower())
+    bigrams = [f"{words[i]} {words[i + 1]}" for i in range(len(words) - 1)]
+    return words + bigrams
+
+
+def _tfidf_vec_simple(tokens: list[str], idf: dict[str, float]) -> dict[str, float]:
+    counts = Counter(tokens)
+    vec = {tok: tf * idf[tok] for tok, tf in counts.items() if tok in idf}
+    norm = math.sqrt(sum(v * v for v in vec.values()))
+    if norm > 0:
+        vec = {k: v / norm for k, v in vec.items()}
+    return vec
+
+
+def _cosine_simple(a: dict[str, float], b: dict[str, float]) -> float:
+    if not a or not b:
+        return 0.0
+    if len(a) > len(b):
+        a, b = b, a
+    return sum(val * b.get(tok, 0.0) for tok, val in a.items())
 
 
 def _chunk_sentences(text: str, max_sentences: int = 3) -> list[str]:
@@ -93,10 +121,7 @@ def _chunk_sentences(text: str, max_sentences: int = 3) -> list[str]:
 
 def rebuild_civic_knowledge_index(db: Session) -> dict[str, Any]:
     """Rebuild TF-IDF index from live complaint rows + metabolism historical blocks."""
-    global _rag_chunks, _rag_vectorizer, _rag_matrix
-
-    from sklearn.feature_extraction.text import TfidfVectorizer
-    from sklearn.metrics.pairwise import cosine_similarity
+    global _rag_chunks, _rag_vectorizer, _rag_matrix, _rag_idf, _rag_doc_vecs, _rag_method
 
     chunks: list[dict[str, Any]] = []
     ward_map = {w.id: w.name for w in db.query(Ward).all()}
@@ -132,40 +157,68 @@ def rebuild_civic_knowledge_index(db: Session) -> dict[str, Any]:
     if not chunks:
         _rag_vectorizer = None
         _rag_matrix = None
+        _rag_idf = {}
+        _rag_doc_vecs = []
         return {"ok": True, "chunk_count": 0}
 
-    _rag_vectorizer = TfidfVectorizer(stop_words="english", ngram_range=(1, 2))
-    _rag_matrix = _rag_vectorizer.fit_transform([c["text"] for c in chunks])
-    # Touch cosine_similarity import so the dependency is validated at rebuild time
-    _ = cosine_similarity
-    return {
-        "ok": True,
-        "chunk_count": len(chunks),
-        "embedding_method": "tfidf_sklearn",
-        "reason": (
-            "Used scikit-learn TF-IDF + cosine similarity because sentence-transformers "
-            "is not installed and would add a heavy local model dependency."
-        ),
-    }
+    try:
+        from sklearn.feature_extraction.text import TfidfVectorizer
+        from sklearn.metrics.pairwise import cosine_similarity
+
+        _rag_vectorizer = TfidfVectorizer(stop_words="english", ngram_range=(1, 2))
+        _rag_matrix = _rag_vectorizer.fit_transform([c["text"] for c in chunks])
+        _ = cosine_similarity
+        _rag_method = "tfidf_sklearn"
+        return {
+            "ok": True,
+            "chunk_count": len(chunks),
+            "embedding_method": "tfidf_sklearn",
+            "reason": (
+                "Used scikit-learn TF-IDF + cosine similarity because sentence-transformers "
+                "is not installed and would add a heavy local model dependency."
+            ),
+        }
+    except ImportError:
+        _rag_vectorizer = None
+        _rag_matrix = None
+        docs_tokens = [_tokenize_simple(c["text"]) for c in chunks]
+        df: Counter[str] = Counter()
+        for toks in docs_tokens:
+            df.update(set(toks))
+        n_docs = len(docs_tokens)
+        _rag_idf = {tok: math.log((1 + n_docs) / (1 + cnt)) + 1.0 for tok, cnt in df.items()}
+        _rag_doc_vecs = [_tfidf_vec_simple(toks, _rag_idf) for toks in docs_tokens]
+        _rag_method = "tfidf_pure_python"
+        return {
+            "ok": True,
+            "chunk_count": len(chunks),
+            "embedding_method": "tfidf_pure_python",
+            "reason": "Used lightweight pure-Python TF-IDF fallback (scikit-learn not installed).",
+        }
 
 
 def search_civic_knowledge(db: Session, query: str, top_k: int = 5) -> dict[str, Any]:
     """Retrieve top-k civic knowledge chunks for a query (real TF-IDF over live corpus)."""
-    from sklearn.metrics.pairwise import cosine_similarity
-
     q = (query or "").strip()
     if not q:
         return {"ok": False, "error": "empty_query", "message": "query must be a non-empty string."}
 
-    if not _rag_chunks or _rag_vectorizer is None or _rag_matrix is None:
+    if not _rag_chunks or (_rag_vectorizer is None and not _rag_doc_vecs):
         rebuild_civic_knowledge_index(db)
 
-    if not _rag_chunks or _rag_vectorizer is None or _rag_matrix is None:
+    if not _rag_chunks:
         return {"ok": True, "matches": [], "message": "Knowledge corpus is empty."}
 
     k = max(1, min(int(top_k or 5), 5))
-    q_vec = _rag_vectorizer.transform([q])
-    scores = cosine_similarity(q_vec, _rag_matrix).flatten()
+    if _rag_vectorizer is not None and _rag_matrix is not None:
+        from sklearn.metrics.pairwise import cosine_similarity
+
+        q_vec = _rag_vectorizer.transform([q])
+        scores = cosine_similarity(q_vec, _rag_matrix).flatten()
+    else:
+        q_vec = _tfidf_vec_simple(_tokenize_simple(q), _rag_idf)
+        scores = [_cosine_simple(q_vec, d_vec) for d_vec in _rag_doc_vecs]
+
     ranked = sorted(enumerate(scores), key=lambda x: x[1], reverse=True)[:k]
 
     matches = []
@@ -184,7 +237,7 @@ def search_civic_knowledge(db: Session, query: str, top_k: int = 5) -> dict[str,
         "ok": True,
         "query": q,
         "matches": matches,
-        "embedding_method": "tfidf_sklearn",
+        "embedding_method": _rag_method,
         "citation_instruction": (
             "When using any fact from these matches, cite the source label explicitly "
             "(e.g. 'Based on Complaint #12 in Tilakwadi...')."
